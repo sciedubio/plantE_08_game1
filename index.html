@@ -1,0 +1,828 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+  <title>광합성 타이쿤: 식물 제국 건설</title>
+  
+  <!-- PWA & Meta -->
+  <meta name="theme-color" content="#16a34a">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <link rel="apple-touch-icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🌱</text></svg>">
+  
+  <!-- Fonts -->
+  <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+KR:wght@400;500;700;900&display=swap" rel="stylesheet">
+  
+  <!-- CDNs -->
+  <script crossorigin src="https://cdn.jsdelivr.net/npm/react@18.3.1/umd/react.production.min.js"></script>
+  <script crossorigin src="https://cdn.jsdelivr.net/npm/react-dom@18.3.1/umd/react-dom.production.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@babel/standalone@7.24.7/babel.min.js"></script>
+  <script src="https://cdn.tailwindcss.com/3.4.16"></script>
+
+  <style>
+    :root {
+      --safe-top: env(safe-area-inset-top, 0px);
+      --safe-bottom: env(safe-area-inset-bottom, 0px);
+      font-family: 'Noto Sans KR', sans-serif;
+    }
+    
+    body {
+      margin: 0; padding: 0;
+      background-color: #f0fdf4;
+      overflow: hidden;
+    }
+
+    .h-screen-safe { height: 100dvh; height: calc(var(--vh, 1vh) * 100); }
+    .glass { background: rgba(255, 255, 255, 0.85); backdrop-filter: blur(8px); border: 1px solid rgba(255, 255, 255, 0.3); }
+    .btn { transition: transform 0.1s; }
+    .btn:active { transform: scale(0.95); }
+    .scrollable-panel { overflow-y: auto; touch-action: pan-y; }
+    ::-webkit-scrollbar { width: 6px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 3px; }
+    
+    @keyframes blink { 0%, 100% { opacity: 1; } 50% { opacity: 0.5; } }
+    .animate-blink { animation: blink 1s infinite; }
+  </style>
+</head>
+<body>
+  <div id="root"></div>
+
+  <script type="text/babel" data-presets="react">
+    const setVH = () => document.documentElement.style.setProperty('--vh', `${window.innerHeight * 0.01}px`);
+    window.addEventListener('resize', setVH); setVH();
+
+    const GOOGLE_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbw8mijvapizkTvaxIeorOINRwaCORpyAYdUfQFtUah9AxuIOKqmBeaOQzkmUIIThM3p/exec"; 
+
+    const QUIZ_POOL = [
+      { q: "광합성은 주로 잎의 엽록체에서 일어난다.", a: true, explain: "엽록체에는 빛을 흡수하는 엽록소가 있어 광합성이 일어납니다." },
+      { q: "광합성에 필요한 주요 물질은 산소와 물이다.", a: false, explain: "이산화탄소와 물이 필요하며, 산소는 결과물입니다." },
+      { q: "낮에는 광합성만 일어나고 밤에는 호흡만 일어난다.", a: false, explain: "호흡은 식물이 살아있는 동안 밤낮 구분 없이 항상 일어납니다." },
+      { q: "식물의 체관은 낮보다 주로 밤에 양분(설탕)을 적극적으로 운반한다.", a: true, explain: "잎에 임시 저장되었던 녹말이 밤에 설탕으로 변해 체관을 타고 이동합니다." },
+      { q: "양분은 물관을 통해 식물의 각 기관으로 운반된다.", a: false, explain: "양분은 체관을 통해 이동하며, 물관은 물의 통로입니다." },
+    ];
+    const shuffle = (array) => [...array].sort(() => Math.random() - 0.5);
+
+    // ----------------------------------------------------------------------
+    // 물리/수학 시뮬레이션 엔진
+    // ----------------------------------------------------------------------
+    class PlantEngine {
+      constructor(canvas, onUpdate) {
+        this.canvas = canvas;
+        this.ctx = canvas.getContext('2d');
+        this.onUpdate = onUpdate;
+        
+        const rect = this.canvas.getBoundingClientRect();
+        this.canvas.width = rect.width;
+        this.canvas.height = rect.height;
+
+        this.particles = [];
+        this.turn = 1;
+        this.maxTurns = 60; // 총 60턴 (30일)
+        this.lastTickTime = performance.now();
+        this.tickInterval = 4000; // 턴 진행 속도 대폭 늦춤 (2초 -> 4초)
+        this.isGameOver = false;
+
+        this.state = {
+          water: 30, glucose: 30, sucrose: 0, storedScore: 0, health: 100,
+          rootLevel: 1, leafLevel: 1, phloemLevel: 0, storageLevel: 0,
+          isDaytime: true,   // 낮/밤
+          weather: 'sunny',  // 날씨: sunny, cloudy, rainy, drought
+          valve: 1.0,        // 체관 밸브 (1.0, 0.5, 0.25)
+          event: null        // 돌발 이벤트: aphids
+        };
+
+        this.ro = new ResizeObserver(() => this.resize());
+        this.ro.observe(this.canvas.parentElement);
+        this.reqId = requestAnimationFrame((t) => this.loop(t));
+        this.notifyUpdate();
+      }
+
+      resize() {
+        const rect = this.canvas.parentElement.getBoundingClientRect();
+        this.canvas.width = rect.width;
+        this.canvas.height = rect.height;
+      }
+
+      destroy() {
+        cancelAnimationFrame(this.reqId);
+        this.ro.disconnect();
+      }
+
+      notifyUpdate() {
+        if (this.onUpdate) this.onUpdate({ turn: this.turn, maxTurns: this.maxTurns, ...this.state });
+      }
+
+      setControl(key, value) {
+        this.state[key] = value;
+        this.notifyUpdate();
+      }
+
+      upgrade(type) {
+        const s = this.state;
+        if (type === 'root' && s.glucose >= this.getCost('root')) {
+          s.glucose -= this.getCost('root'); s.rootLevel++;
+        } else if (type === 'leaf' && s.glucose >= this.getCost('leaf')) {
+          s.glucose -= this.getCost('leaf'); s.leafLevel++;
+        } else if (type === 'phloem' && s.glucose >= this.getCost('phloem')) { // 체관도 포도당으로 변경됨!
+          s.glucose -= this.getCost('phloem'); s.phloemLevel++;
+        } else if (type === 'storage' && s.sucrose >= this.getCost('storage')) {
+          s.sucrose -= this.getCost('storage'); s.storageLevel++;
+        } else {
+          return false;
+        }
+        this.spawnParticles('upgrade', 20);
+        this.notifyUpdate();
+        return true;
+      }
+
+      getCost(type) {
+        const s = this.state;
+        switch(type) {
+          case 'root': return Math.floor(10 * Math.pow(1.5, s.rootLevel - 1));
+          case 'leaf': return Math.floor(15 * Math.pow(1.5, s.leafLevel - 1));
+          case 'phloem': return s.phloemLevel === 0 ? 15 : Math.floor(20 * Math.pow(1.5, s.phloemLevel - 1));
+          case 'storage': return s.storageLevel === 0 ? 20 : Math.floor(30 * Math.pow(1.5, s.storageLevel - 1));
+          default: return 9999;
+        }
+      }
+
+      processTick() {
+        if (this.isGameOver) return;
+        const s = this.state;
+
+        // --- 0. 환경 변화 (자동화) ---
+        s.isDaytime = (this.turn % 2 !== 0); // 홀수 턴은 낮, 짝수 턴은 밤
+
+        // 날씨 변화 (2일에 한 번씩 확률적 변경)
+        if (this.turn % 4 === 1) {
+          if (Math.random() < 0.4) {
+            const w = ['sunny', 'sunny', 'cloudy', 'rainy', 'drought'];
+            s.weather = w[Math.floor(Math.random() * w.length)];
+          } else {
+            s.weather = 'sunny';
+          }
+        }
+        
+        // 진딧물 이벤트 처리
+        if (s.event === 'aphids') {
+          if (Math.random() < 0.4) s.event = null; // 진딧물 사라짐
+        } else {
+          if (this.turn > 10 && Math.random() < 0.1) s.event = 'aphids'; // 진딧물 출현
+        }
+
+        // --- 1. 뿌리 (물 흡수) ---
+        let waterMult = 1;
+        if (s.weather === 'rainy') waterMult = 2;
+        if (s.weather === 'drought') waterMult = 0;
+        
+        const waterGain = s.rootLevel * 3 * waterMult;
+        s.water += waterGain;
+        if(waterGain > 0) this.spawnFlowParticles('water', waterGain);
+
+        // --- 2. 잎 (광합성 - '낮'에만) ---
+        if (s.isDaytime) {
+          let lightMult = 1;
+          if (s.weather === 'sunny') lightMult = 1.5;
+          if (s.weather === 'cloudy' || s.weather === 'rainy') lightMult = 0.5;
+          
+          const lightAvailable = s.leafLevel * 4 * lightMult;
+          const photoSynthesisAmount = Math.min(s.water, lightAvailable);
+          s.water -= photoSynthesisAmount;
+          const glucoseGain = photoSynthesisAmount * 2;
+          s.glucose += glucoseGain;
+          if(glucoseGain > 0) this.spawnFlowParticles('glucose', photoSynthesisAmount);
+        }
+
+        // --- 3. 체관 (양분 이동 - '밤'에만) ---
+        if (!s.isDaytime && s.phloemLevel > 0) {
+          const transportCapacity = s.phloemLevel * 6;
+          const transported = Math.floor(Math.min(s.glucose, transportCapacity) * s.valve);
+          s.glucose -= transported;
+          s.sucrose += transported;
+          if(transported > 0) this.spawnFlowParticles('sucrose', transported);
+        }
+
+        // --- 4. 저장소 (점수화 - 항상) ---
+        if (s.storageLevel > 0) {
+          const storeCapacity = s.storageLevel * 4;
+          const stored = Math.min(s.sucrose, storeCapacity);
+          s.sucrose -= stored;
+          s.storedScore += stored;
+          if(stored > 0) this.spawnFlowParticles('store', stored);
+        }
+
+        // --- 5. 호흡 (유지비) ---
+        let maintainCost = Math.floor((s.rootLevel + s.leafLevel + s.phloemLevel + s.storageLevel) * 0.8);
+        if (s.event === 'aphids') maintainCost *= 3; // 진딧물 습격시 유지비 폭증!
+        
+        let remainingCost = maintainCost;
+        if (s.glucose >= remainingCost) {
+          s.glucose -= remainingCost; remainingCost = 0;
+        } else {
+          remainingCost -= s.glucose; s.glucose = 0;
+        }
+
+        if (remainingCost > 0) {
+          if (s.sucrose >= remainingCost) {
+            s.sucrose -= remainingCost; remainingCost = 0;
+          } else {
+            remainingCost -= s.sucrose; s.sucrose = 0;
+          }
+        }
+
+        if (remainingCost > 0) {
+          s.health -= (remainingCost * 5); // 굶으면 체력 깎임
+        } else {
+          s.health = Math.min(100, s.health + (s.event === 'aphids' ? 0 : 5)); // 진딧물 있으면 자연회복 불가
+        }
+
+        if (s.health <= 0) {
+          s.health = 0; this.isGameOver = true;
+        }
+
+        this.turn++;
+        if (this.turn > this.maxTurns) this.isGameOver = true;
+
+        this.notifyUpdate();
+      }
+
+      spawnFlowParticles(type, count) {
+        const amount = Math.min(count, 10);
+        for(let i=0; i<amount; i++) {
+          this.particles.push({
+            type, life: 1.0,
+            x: 0, y: 0, speed: Math.random() * 0.02 + 0.01,
+            offset: (Math.random() - 0.5) * 20
+          });
+        }
+      }
+
+      spawnParticles(type, count) {
+        const cx = this.canvas.width / 2; const cy = this.canvas.height / 2;
+        for(let i=0; i<count; i++) {
+          this.particles.push({
+            type: 'explode', x: cx, y: cy,
+            vx: (Math.random() - 0.5) * 10, vy: (Math.random() - 0.5) * 10,
+            life: 1.0, color: type === 'upgrade' ? '#fbbf24' : '#ef4444'
+          });
+        }
+      }
+
+      loop(time) {
+        if (!this.isGameOver && time - this.lastTickTime > this.tickInterval) {
+          this.processTick();
+          this.lastTickTime = time;
+        }
+        this.render();
+        this.reqId = requestAnimationFrame((t) => this.loop(t));
+      }
+
+      render() {
+        const { ctx, canvas } = this;
+        const { width: w, height: h } = canvas;
+        const s = this.state;
+
+        // 배경색 (낮/밤/날씨)
+        if (s.isDaytime) {
+          if (s.weather === 'rainy' || s.weather === 'cloudy') ctx.fillStyle = '#94a3b8'; // 흐린 하늘
+          else ctx.fillStyle = '#bae6fd'; // 맑은 하늘
+        } else {
+          ctx.fillStyle = '#1e1b4b'; // 밤 하늘
+        }
+        ctx.fillRect(0, 0, w, h);
+
+        // 해와 달 애니메이션 (턴 진행도에 따라 좌에서 우로 이동)
+        const tickProgress = Math.min(1, (performance.now() - this.lastTickTime) / this.tickInterval);
+        const skyX = w * 0.1 + (w * 0.8 * tickProgress);
+        const skyY = h * 0.15 - Math.sin(tickProgress * Math.PI) * (h * 0.05);
+        
+        ctx.beginPath();
+        if (s.isDaytime) {
+          ctx.arc(skyX, skyY, 20 + Math.sin(performance.now()*0.005)*3, 0, Math.PI*2);
+          ctx.fillStyle = '#fde047';
+          ctx.shadowBlur = 20; ctx.shadowColor = '#fef08a';
+        } else {
+          ctx.arc(skyX, skyY, 15, 0, Math.PI*2);
+          ctx.fillStyle = '#fef08a';
+          ctx.shadowBlur = 10; ctx.shadowColor = '#ffffff';
+        }
+        ctx.fill(); ctx.shadowBlur = 0;
+
+        // 비 내리는 효과
+        if (s.weather === 'rainy') {
+          ctx.strokeStyle = '#60a5fa'; ctx.lineWidth = 1;
+          for(let i=0; i<30; i++) {
+            ctx.beginPath();
+            let rx = Math.random() * w; let ry = Math.random() * h;
+            ctx.moveTo(rx, ry); ctx.lineTo(rx - 5, ry + 15); ctx.stroke();
+          }
+        }
+
+        // 땅
+        const dirtY = h * 0.8;
+        ctx.fillStyle = s.weather === 'drought' ? '#9a3412' : '#78350f'; // 가뭄엔 붉은 땅
+        ctx.fillRect(0, dirtY, w, h * 0.2);
+
+        // 메인 줄기
+        const stemWidth = 10 + s.phloemLevel * 2;
+        const stemX = w / 2;
+        const stemTop = h * 0.3 - s.leafLevel * 5;
+        
+        ctx.fillStyle = '#22c55e';
+        if(s.health < 50) ctx.fillStyle = '#84cc16';
+        if(s.health < 20) ctx.fillStyle = '#a3e635';
+        ctx.fillRect(stemX - stemWidth/2, stemTop, stemWidth, dirtY - stemTop);
+
+        // 체관 시각화
+        if (s.phloemLevel > 0) {
+          ctx.fillStyle = '#d9f99d';
+          ctx.fillRect(stemX - stemWidth/4, stemTop, stemWidth/2, dirtY - stemTop);
+        }
+
+        // 뿌리
+        ctx.strokeStyle = '#d97706'; ctx.lineWidth = 3;
+        for (let i = 0; i < s.rootLevel; i++) {
+          ctx.beginPath(); ctx.moveTo(stemX, dirtY);
+          const angle = (Math.PI / 2) + (i - s.rootLevel/2) * 0.2;
+          const length = 40 + (s.rootLevel * 5) + Math.random()*10;
+          ctx.quadraticCurveTo(
+            stemX + Math.cos(angle)*length*0.5, dirtY + Math.sin(angle)*length*0.5,
+            stemX + Math.cos(angle)*length, dirtY + Math.sin(angle)*length
+          );
+          ctx.stroke();
+        }
+
+        // 잎
+        ctx.fillStyle = '#15803d';
+        for (let i = 0; i < s.leafLevel; i++) {
+          const lY = stemTop + 20 + i * 15;
+          if (lY > dirtY - 20) break;
+          const dir = i % 2 === 0 ? 1 : -1;
+          ctx.beginPath();
+          ctx.ellipse(stemX + dir * 30, lY, 25, 10, dir * 0.2, 0, Math.PI*2);
+          ctx.fill();
+        }
+
+        // 열매 (저장소)
+        if (s.storageLevel > 0) {
+          ctx.fillStyle = '#f59e0b';
+          for (let i = 0; i < Math.min(s.storageLevel, 10); i++) {
+            const fX = stemX + ((i%2===0)?-1:1) * (15 + stemWidth/2);
+            const fY = dirtY - 30 - Math.floor(i/2)*20;
+            ctx.beginPath(); ctx.arc(fX, fY, 12, 0, Math.PI*2); ctx.fill();
+          }
+        }
+
+        // 돌발이벤트: 진딧물
+        if (s.event === 'aphids') {
+          ctx.fillStyle = '#ef4444'; // 빨간 벌레
+          for(let i=0; i<3; i++) {
+             ctx.beginPath();
+             const bugY = stemTop + 30 + i*20 + Math.sin(performance.now()*0.01 + i)*5;
+             ctx.arc(stemX + (Math.random()-0.5)*10, bugY, 4, 0, Math.PI*2);
+             ctx.fill();
+          }
+        }
+
+        // 파티클
+        for (let i = this.particles.length - 1; i >= 0; i--) {
+          const p = this.particles[i];
+          if (p.type === 'explode') {
+            p.x += p.vx; p.y += p.vy; p.life -= 0.02;
+            ctx.fillStyle = p.color;
+            ctx.globalAlpha = Math.max(0, p.life);
+            ctx.beginPath(); ctx.arc(p.x, p.y, 3, 0, Math.PI*2); ctx.fill();
+            ctx.globalAlpha = 1.0;
+            if (p.life <= 0) this.particles.splice(i, 1);
+            continue;
+          }
+
+          p.life -= p.speed;
+          let px = stemX + p.offset;
+          let py = stemTop;
+          
+          if (p.type === 'water') {
+            py = dirtY - (dirtY - stemTop) * (1 - p.life);
+            ctx.fillStyle = '#3b82f6';
+          } else if (p.type === 'glucose') {
+            py = stemTop + (dirtY - stemTop)*0.3 * (1 - p.life);
+            ctx.fillStyle = '#84cc16';
+          } else if (p.type === 'sucrose') {
+            py = stemTop + (dirtY - stemTop) * (1 - p.life);
+            ctx.fillStyle = '#ffffff';
+          } else if (p.type === 'store') {
+            py = (dirtY - 40) - 20 * (1 - p.life);
+            px += (Math.random()-0.5)*30;
+            ctx.fillStyle = '#fcd34d';
+          }
+
+          ctx.beginPath(); ctx.arc(px, py, 4, 0, Math.PI*2); ctx.fill();
+          if (p.life <= 0) this.particles.splice(i, 1);
+        }
+      }
+    }
+
+    // ----------------------------------------------------------------------
+    // React UI 컴포넌트
+    // ----------------------------------------------------------------------
+    const { useState, useEffect, useRef, useCallback } = React;
+
+    const TopBar = ({ onGuideClick }) => (
+      <div className="absolute top-0 left-0 w-full p-4 flex justify-end items-center z-40 pointer-events-none" style={{ paddingTop: 'max(16px, var(--safe-top))' }}>
+        <button onClick={onGuideClick} className="pointer-events-auto bg-black/60 text-white px-3 py-1.5 rounded-full text-sm font-bold backdrop-blur flex items-center gap-1 btn">
+          ⚙️ DB 연동
+        </button>
+      </div>
+    );
+
+    const Modal = ({ children }) => (
+      <div className="fixed inset-0 z-[100] bg-black/50 backdrop-blur-sm flex items-center justify-center p-4">
+        <div className="bg-white rounded-2xl max-w-md w-full max-h-[90dvh] overflow-y-auto shadow-2xl relative">
+          {children}
+        </div>
+      </div>
+    );
+
+    const IntroView = ({ onStart }) => (
+      <div className="h-screen-safe flex flex-col items-center justify-center p-6 text-center bg-gradient-to-b from-sky-100 to-green-100">
+        <div className="text-6xl mb-4 animate-bounce">🌱</div>
+        <h1 className="text-3xl font-black text-green-900 mb-2">광합성 타이쿤</h1>
+        <h2 className="text-xl font-bold text-green-700 mb-6">식물 제국 건설 (심화편)</h2>
+        
+        <div className="bg-white/80 p-5 rounded-2xl shadow-sm mb-8 text-left max-w-sm w-full leading-relaxed backdrop-blur text-sm">
+          <ul className="list-disc pl-5 space-y-2">
+            <li>☀️ <b>낮:</b> 물을 흡수해 포도당(🧪)을 생산합니다. (날씨 영향)</li>
+            <li>🌙 <b>밤:</b> 광합성을 멈추고 포도당을 설탕(📦)으로 수송합니다.</li>
+            <li>🎚️ <b>밸브:</b> 밤에 수송할 양분의 비율을 조절하세요.</li>
+            <li>🐛 <b>진딧물:</b> 돌발 출현 시 체력 소모가 극심해집니다!</li>
+          </ul>
+        </div>
+        
+        <button onClick={onStart} className="btn bg-green-600 text-white text-xl font-bold py-4 px-12 rounded-full shadow-lg hover:bg-green-700">
+          실험 시작하기
+        </button>
+      </div>
+    );
+
+    const SimulationView = ({ onFinish }) => {
+      const canvasRef = useRef(null);
+      const engineRef = useRef(null);
+      const [gameState, setGameState] = useState({
+        turn: 1, maxTurns: 60, water: 0, glucose: 0, sucrose: 0, storedScore: 0, health: 100,
+        rootLevel: 1, leafLevel: 1, phloemLevel: 0, storageLevel: 0,
+        isDaytime: true, weather: 'sunny', valve: 1.0, event: null
+      });
+
+      useEffect(() => {
+        if (!canvasRef.current) return;
+        const engine = new PlantEngine(canvasRef.current, (state) => {
+          setGameState(state);
+          if (state.health <= 0 || state.turn > state.maxTurns) {
+            engine.isGameOver = true;
+            setTimeout(() => onFinish(state), 1500);
+          }
+        });
+        engineRef.current = engine;
+        return () => engine.destroy();
+      }, [onFinish]);
+
+      const { turn, maxTurns, water, glucose, sucrose, storedScore, health, rootLevel, leafLevel, phloemLevel, storageLevel, isDaytime, weather, valve, event } = gameState;
+      const isGameOver = health <= 0 || turn > maxTurns;
+      const days = Math.ceil(turn / 2); // 2턴 = 1일
+
+      const getWeatherInfo = (w) => {
+        switch(w) {
+          case 'sunny': return { i: '☀️', t: '맑음 (광합성↑)' };
+          case 'cloudy': return { i: '☁️', t: '흐림 (광합성↓)' };
+          case 'rainy': return { i: '🌧️', t: '비 (물 흡수↑)' };
+          case 'drought': return { i: '🏜️', t: '가뭄 (물 고갈)' };
+          default: return { i: '', t: '' };
+        }
+      };
+
+      const UpgradeBtn = ({ type, title, level, currentRes, costType, desc }) => {
+        const cost = engineRef.current ? engineRef.current.getCost(type) : 999;
+        const canAfford = currentRes >= cost;
+        const cIcon = costType === 'glucose' ? '🧪' : '📦';
+        return (
+          <button 
+            onClick={() => engineRef.current.upgrade(type)}
+            disabled={!canAfford || isGameOver}
+            className={`w-full text-left p-3 rounded-xl border-2 transition-colors btn flex justify-between items-center ${
+              canAfford && !isGameOver ? 'border-green-400 bg-green-50' : 'border-gray-200 bg-gray-50 opacity-60'
+            }`}
+          >
+            <div>
+              <div className="font-bold text-gray-800">{title} <span className="text-green-600 bg-green-100 px-2 rounded-full text-xs ml-1">Lv.{level}</span></div>
+              <div className="text-[10px] text-gray-500 mt-1">{desc}</div>
+            </div>
+            <div className={`text-sm font-bold ${canAfford ? 'text-red-500' : 'text-gray-400'}`}>
+              {cIcon} -{cost}
+            </div>
+          </button>
+        );
+      };
+
+      return (
+        <div className="h-screen-safe flex flex-col min-[768px]:flex-row bg-sky-50 overflow-hidden relative">
+          
+          <div className="flex-1 relative min-h-[300px]">
+            <canvas ref={canvasRef} className="absolute inset-0 w-full h-full block" style={{ touchAction: 'none' }} />
+            
+            {/* HUD Status */}
+            <div className="absolute top-0 left-0 w-full p-2 pointer-events-none z-10" style={{ paddingTop: 'max(8px, var(--safe-top))' }}>
+              <div className="glass mx-auto max-w-md rounded-2xl p-3 shadow-md flex flex-col gap-2">
+                <div className="flex justify-between items-center text-sm">
+                  <div className="font-bold text-gray-700">🗓 {days}일차 ({isDaytime ? '낮' : '밤'}) <span className="text-[10px] text-gray-400 font-normal">{turn}/{maxTurns}턴</span></div>
+                  <div className="font-bold text-blue-800 bg-blue-100 px-2 rounded">{getWeatherInfo(weather).i} {getWeatherInfo(weather).t}</div>
+                  <div className="font-bold text-red-500">❤️ {health}%</div>
+                </div>
+                
+                {event === 'aphids' && (
+                  <div className="text-center bg-red-500 text-white font-black text-xs p-1 rounded animate-blink">
+                    🐛 진딧물 습격! 호흡량(유지비) 3배 폭증!
+                  </div>
+                )}
+                
+                <div className="grid grid-cols-4 gap-1 text-center text-xs font-bold">
+                  <div className="bg-blue-100 text-blue-700 p-1.5 rounded-lg">💧 {water}</div>
+                  <div className="bg-green-100 text-green-700 p-1.5 rounded-lg">🧪 {glucose}</div>
+                  <div className="bg-white border text-gray-700 p-1.5 rounded-lg">📦 {sucrose}</div>
+                  <div className="bg-yellow-100 text-yellow-700 p-1.5 rounded-lg">🌟 {storedScore}</div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div className="w-full min-[768px]:w-80 bg-white border-l border-gray-200 shadow-xl z-20 flex flex-col h-[55%] min-[768px]:h-full scrollable-panel pb-safe">
+            
+            {/* Tactics Panel */}
+            <div className="p-3 border-b border-gray-200 bg-gray-100">
+              <h3 className="font-black text-gray-800 text-sm mb-2">🕹️ 작전 통제소</h3>
+              
+              {/* 자동 낮밤 인디케이터 */}
+              <div className={`p-2 rounded-lg mb-3 flex items-center justify-center font-bold text-xs shadow-sm transition-colors ${
+                isDaytime ? 'bg-blue-50 text-blue-800 border border-blue-200' : 'bg-indigo-900 text-indigo-100 border border-indigo-700'
+              }`}>
+                {isDaytime ? '☀️ 현재: 낮 (포도당 생산 집중)' : '🌙 현재: 밤 (설탕 수송 집중)'}
+              </div>
+              
+              <div className="flex items-center gap-2">
+                <span className="text-xs font-bold text-gray-600 w-16">밤 수송량</span>
+                {[0.25, 0.5, 1.0].map(v => (
+                  <button 
+                    key={v} onClick={() => engineRef.current.setControl('valve', v)}
+                    className={`flex-1 py-1.5 rounded text-xs font-bold btn ${valve === v ? 'bg-gray-800 text-white' : 'bg-white border text-gray-500'}`}
+                  >{v * 100}%</button>
+                ))}
+              </div>
+            </div>
+
+            {/* Upgrades */}
+            <div className="p-3 space-y-2 flex-1 overflow-y-auto">
+              <UpgradeBtn type="root" title="뿌리 강화" level={rootLevel} currentRes={glucose} costType="glucose" desc="물 흡수량 증가" />
+              <UpgradeBtn type="leaf" title="잎사귀 추가" level={leafLevel} currentRes={glucose} costType="glucose" desc="광합성 증가 (포도당 생산)" />
+              <UpgradeBtn type="phloem" title="체관 확장" level={phloemLevel} currentRes={glucose} costType="glucose" desc="야간 설탕 운송량 증가" />
+              <UpgradeBtn type="storage" title="저장소 건설" level={storageLevel} currentRes={sucrose} costType="sucrose" desc="설탕 저장 -> 점수(🌟) 획득" />
+            </div>
+
+            <div className="p-2 border-t border-gray-100 pb-safe">
+              <button onClick={() => onFinish(gameState)} className="w-full py-2 bg-gray-200 text-gray-700 font-bold rounded-lg btn text-sm">
+                조기 수확 (실험 종료)
+              </button>
+            </div>
+          </div>
+        </div>
+      );
+    };
+
+    const ReportView = ({ resultData, onSubmit, onRestart }) => {
+      const [studentId, setStudentId] = useState('');
+      const [studentName, setStudentName] = useState('');
+      const [insight, setInsight] = useState('');
+      const [quizzes, setQuizzes] = useState([]);
+      const [answers, setAnswers] = useState([null, null, null]);
+      const [showResult, setShowResult] = useState([false, false, false]);
+      const [alertMsg, setAlertMsg] = useState('');
+
+      useEffect(() => setQuizzes(shuffle(QUIZ_POOL).slice(0, 3)), []);
+
+      const handleAnswer = (index, val) => {
+        const newAns = [...answers]; newAns[index] = val; setAnswers(newAns);
+        const newShow = [...showResult]; newShow[index] = true; setShowResult(newShow);
+      };
+
+      const handleSubmit = () => {
+        if (!studentId.trim() || !studentName.trim() || !insight.trim()) return setAlertMsg('정보를 모두 입력해주세요.');
+        if (answers.includes(null)) return setAlertMsg('퀴즈를 모두 풀어야 합니다.');
+        const score = answers.filter((a, i) => a === quizzes[i].a).length;
+        onSubmit({ studentId, studentName, insight, quizScore: score, ...resultData });
+      };
+
+      return (
+        <div className="h-screen-safe scrollable-panel bg-gray-50 p-4 pb-20">
+          <div className="max-w-2xl mx-auto space-y-6">
+            
+            <div className="bg-white p-6 rounded-2xl shadow-sm text-center border-t-4 border-green-500">
+              <h2 className="text-2xl font-black text-green-700 mb-2">실험 완료!</h2>
+              <div className="mt-4 inline-block bg-yellow-100 text-yellow-800 text-3xl font-black px-6 py-3 rounded-full shadow-inner">
+                🌟 총 수확량: {resultData.storedScore}
+              </div>
+              <div className="grid grid-cols-2 gap-2 mt-6 text-sm font-bold text-gray-600">
+                <div className="bg-gray-100 p-2 rounded">생존: {Math.ceil(resultData.turn / 2)}일 ({resultData.turn}턴)</div>
+                <div className="bg-gray-100 p-2 rounded">체력: {resultData.health}%</div>
+                <div className="bg-gray-100 p-2 rounded">체관 Lv: {resultData.phloemLevel}</div>
+                <div className="bg-gray-100 p-2 rounded">저장소 Lv: {resultData.storageLevel}</div>
+              </div>
+            </div>
+
+            <div className="bg-white p-6 rounded-2xl shadow-sm space-y-4">
+              <h3 className="font-bold text-lg border-b pb-2">보고서 작성</h3>
+              <div className="flex gap-4">
+                <input type="text" placeholder="학번" className="flex-1 bg-gray-100 p-3 rounded-xl outline-none" value={studentId} onChange={e=>setStudentId(e.target.value)} />
+                <input type="text" placeholder="이름" className="flex-1 bg-gray-100 p-3 rounded-xl outline-none" value={studentName} onChange={e=>setStudentName(e.target.value)} />
+              </div>
+              <textarea placeholder="낮밤 변화와 자원 관리를 하며 알게 된 점은?" className="w-full bg-gray-100 p-3 rounded-xl outline-none h-24 resize-none" value={insight} onChange={e=>setInsight(e.target.value)} />
+            </div>
+
+            <div className="bg-white p-6 rounded-2xl shadow-sm space-y-6">
+              <h3 className="font-bold text-lg border-b pb-2">OX 퀴즈</h3>
+              {quizzes.map((q, idx) => (
+                <div key={idx} className="space-y-3">
+                  <p className="font-medium text-sm text-gray-800">Q{idx+1}. {q.q}</p>
+                  <div className="flex gap-2">
+                    <button disabled={showResult[idx]} onClick={() => handleAnswer(idx, true)} className={`flex-1 py-2 rounded-xl font-bold btn text-sm ${answers[idx] === true ? 'bg-blue-500 text-white' : 'bg-gray-100'}`}>O</button>
+                    <button disabled={showResult[idx]} onClick={() => handleAnswer(idx, false)} className={`flex-1 py-2 rounded-xl font-bold btn text-sm ${answers[idx] === false ? 'bg-red-500 text-white' : 'bg-gray-100'}`}>X</button>
+                  </div>
+                  {showResult[idx] && (
+                    <div className={`p-3 rounded-xl text-xs font-bold ${answers[idx] === q.a ? 'bg-green-100 text-green-700' : 'bg-red-100 text-red-700'}`}>
+                      {answers[idx] === q.a ? '✅ 정답!' : '❌ 오답.'} <span className="font-normal block mt-1">{q.explain}</span>
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+
+            {/* 레이아웃 수정: 버튼 겹침 및 세로 정렬 문제 해결 */}
+            <div className="flex gap-3 mb-8 w-full pb-4">
+              <button onClick={onRestart} className="w-1/3 btn bg-gray-200 text-gray-700 font-bold py-4 rounded-xl shadow-sm hover:bg-gray-300">다시하기</button>
+              <button onClick={handleSubmit} className="w-2/3 btn bg-green-600 text-white font-bold py-4 rounded-xl shadow-lg hover:bg-green-700">결과 제출</button>
+            </div>
+          </div>
+
+          {alertMsg && (
+            <Modal>
+              <div className="p-6 text-center">
+                <p className="font-bold text-gray-800 mb-4">{alertMsg}</p>
+                <button onClick={() => setAlertMsg('')} className="bg-gray-800 text-white px-6 py-2 rounded-xl font-bold btn">확인</button>
+              </div>
+            </Modal>
+          )}
+        </div>
+      );
+    };
+
+    const DoneView = ({ onRestart }) => (
+      <div className="h-screen-safe flex flex-col items-center justify-center p-6 text-center bg-gray-50">
+        <div className="text-6xl mb-4">🎉</div>
+        <h2 className="text-2xl font-black text-gray-800 mb-2">제출 완료!</h2>
+        <p className="text-gray-600 mb-8 max-w-sm text-sm">구글 시트로 안전하게 전송되었습니다.</p>
+        <button onClick={onRestart} className="btn bg-green-600 text-white font-bold py-3 px-8 rounded-full shadow-lg">처음으로</button>
+      </div>
+    );
+
+    const AdminGuideModal = ({ onClose }) => {
+      const [copied, setCopied] = useState(false);
+      
+      const scriptCode = `function doPost(e) {
+  var sheet = SpreadsheetApp.getActiveSpreadsheet().getActiveSheet();
+
+  if (sheet.getLastRow() === 0) {
+    sheet.appendRow(['시간', '학번', '이름', '생존일수', '최종점수(수확량)', '뿌리레벨', '잎레벨', '체관레벨', '저장소레벨', '퀴즈점수', '알게된점']);
+    sheet.getRange(1, 1, 1, sheet.getLastColumn())
+         .setFontWeight('bold')
+         .setBackground('#4a86e8')
+         .setFontColor('#ffffff');
+  }
+
+  var data = JSON.parse(e.postData.contents);
+  sheet.appendRow([
+    data.timestamp, data.studentId, data.studentName,
+    data.day, data.storedScore, 
+    data.rootLevel, data.leafLevel, data.phloemLevel, data.storageLevel,
+    data.quizScore, data.insight
+  ]);
+  
+  return ContentService
+    .createTextOutput(JSON.stringify({ result: 'success' }))
+    .setMimeType(ContentService.MimeType.JSON);
+}`;
+
+      const handleCopy = () => {
+        try {
+          const textarea = document.createElement('textarea');
+          textarea.value = scriptCode;
+          document.body.appendChild(textarea);
+          textarea.select();
+          document.execCommand('copy');
+          document.body.removeChild(textarea);
+          setCopied(true);
+          setTimeout(() => setCopied(false), 2000);
+        } catch (err) {
+          alert("복사에 실패했습니다. 수동으로 드래그해서 복사해주세요.");
+        }
+      };
+
+      return (
+        <Modal>
+          <div className="p-6">
+            <div className="flex justify-between items-center mb-4 border-b pb-2">
+              <h2 className="text-xl font-black text-gray-800">⚙️ 관리자 연동 가이드</h2>
+              <button onClick={onClose} className="text-gray-400 hover:text-gray-800 text-2xl font-bold">&times;</button>
+            </div>
+            
+            <div className="space-y-4 text-sm text-gray-700">
+              <div className="bg-blue-50 p-3 rounded-lg border border-blue-100">
+                <span className="font-bold text-blue-800">1. 구글 스프레드시트 준비</span><br/>
+                새 스프레드시트를 만들고 [확장 프로그램] &gt; [Apps Script]를 엽니다.
+              </div>
+              
+              <div>
+                <div className="flex justify-between items-end mb-1">
+                  <span className="font-bold">2. 아래 코드를 붙여넣기</span>
+                  <button onClick={handleCopy} className="bg-gray-800 text-white text-xs px-3 py-1.5 rounded-lg font-bold btn">
+                    {copied ? '✅ 복사됨' : '복사하기'}
+                  </button>
+                </div>
+                <textarea readOnly value={scriptCode} className="w-full h-40 bg-gray-50 border rounded-lg p-2 font-mono text-xs text-gray-600 outline-none resize-none" />
+              </div>
+
+              <div className="bg-gray-50 p-3 rounded-lg border">
+                <span className="font-bold">3. 배포하기</span><br/>
+                우측 상단 [배포] - [새 배포] - 유형: [웹 앱]<br/>
+                액세스 권한: <b>모든 사용자(Anyone)</b>로 설정 후 배포
+              </div>
+              
+              <div className="bg-yellow-50 p-3 rounded-lg border border-yellow-100">
+                <span className="font-bold text-yellow-800">4. URL 적용</span><br/>
+                생성된 웹 앱 URL을 코드 최상단의 <code className="bg-white px-1 rounded text-red-500 font-bold">GOOGLE_SCRIPT_URL</code> 변수값으로 붙여넣으세요.
+              </div>
+            </div>
+          </div>
+        </Modal>
+      );
+    };
+
+    const App = () => {
+      const [view, setView] = useState('intro');
+      const [resultData, setResultData] = useState(null);
+      const [showGuide, setShowGuide] = useState(false);
+      const [isSubmitting, setIsSubmitting] = useState(false);
+      const [submitError, setSubmitError] = useState('');
+
+      const navigate = useCallback((nextView) => { setView(nextView); window.history.pushState({ view: nextView }, ''); }, []);
+
+      useEffect(() => {
+        window.history.replaceState({ view: 'intro' }, '');
+        const onPop = (e) => setView(e.state?.view || 'intro');
+        window.addEventListener('popstate', onPop);
+        return () => window.removeEventListener('popstate', onPop);
+      }, []);
+
+      const submitData = async (data) => {
+        if (!GOOGLE_SCRIPT_URL) return setSubmitError('DB 연동 URL이 없습니다.');
+        setIsSubmitting(true);
+        try {
+          const payload = { 
+            timestamp: new Date().toLocaleString(), 
+            day: Math.ceil(data.turn / 2), // 기존 시트 호환성 유지
+            ...data 
+          };
+          await fetch(GOOGLE_SCRIPT_URL, { method: 'POST', mode: 'no-cors', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+          navigate('done');
+        } catch (err) { setSubmitError('제출 실패.'); } 
+        finally { setIsSubmitting(false); }
+      };
+
+      return (
+        <div className="font-sans text-gray-900 selection:bg-green-200 antialiased h-screen-safe relative overflow-hidden">
+          <TopBar onGuideClick={() => setShowGuide(true)} />
+          {view === 'intro' && <IntroView onStart={() => navigate('simulation')} />}
+          {view === 'simulation' && <SimulationView onFinish={(data) => { setResultData(data); navigate('report'); }} />}
+          {view === 'report' && <ReportView resultData={resultData} onSubmit={submitData} onRestart={() => navigate('simulation')} />}
+          {view === 'done' && <DoneView onRestart={() => navigate('intro')} />}
+
+          {submitError && <Modal><div className="p-6 text-center"><p className="font-bold mb-4">{submitError}</p><button onClick={() => setSubmitError('')} className="bg-gray-800 text-white px-6 py-2 rounded-xl">확인</button></div></Modal>}
+          {isSubmitting && <Modal><div className="p-8 text-center"><div className="w-10 h-10 border-4 border-gray-200 border-t-green-500 rounded-full animate-spin mx-auto mb-4"></div><p className="font-bold">전송 중...</p></div></Modal>}
+          {showGuide && <AdminGuideModal onClose={() => setShowGuide(false)} />}
+        </div>
+      );
+    };
+
+    const root = ReactDOM.createRoot(document.getElementById('root'));
+    root.render(<App />);
+  </script>
+</body>
+</html>
