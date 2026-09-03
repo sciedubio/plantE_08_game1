@@ -73,9 +73,9 @@
         this.ctx = canvas.getContext('2d');
         this.onUpdate = onUpdate;
         
-        const rect = this.canvas.getBoundingClientRect();
-        this.canvas.width = rect.width;
-        this.canvas.height = rect.height;
+        // [개선 2] 논리적 픽셀 저장용 변수 (DPR 대응)
+        this.w = 0;
+        this.h = 0;
 
         this.particles = [];
         this.turn = 1;
@@ -93,6 +93,9 @@
           event: null        // 돌발 이벤트: aphids
         };
 
+        // [개선 2] 초기화 시점부터 DPR 적용 리사이즈 실행
+        this.resize();
+
         this.ro = new ResizeObserver(() => this.resize());
         this.ro.observe(this.canvas.parentElement);
         this.reqId = requestAnimationFrame((t) => this.loop(t));
@@ -101,8 +104,15 @@
 
       resize() {
         const rect = this.canvas.parentElement.getBoundingClientRect();
-        this.canvas.width = rect.width;
-        this.canvas.height = rect.height;
+        // [개선 2] Canvas DPR(Device Pixel Ratio) 적용으로 태블릿/모바일 고해상도 선명도 확보
+        const dpr = window.devicePixelRatio || 1;
+        this.canvas.width = rect.width * dpr;
+        this.canvas.height = rect.height * dpr;
+        this.ctx.scale(dpr, dpr);
+        
+        // 렌더링에 사용할 논리적 픽셀 크기 저장
+        this.w = rect.width;
+        this.h = rect.height;
       }
 
       destroy() {
@@ -260,7 +270,8 @@
       }
 
       spawnParticles(type, count) {
-        const cx = this.canvas.width / 2; const cy = this.canvas.height / 2;
+        // [개선 2] canvas.width 대신 고해상도 대응이 완료된 논리적 픽셀(this.w) 사용
+        const cx = this.w / 2; const cy = this.h / 2;
         for(let i=0; i<count; i++) {
           this.particles.push({
             type: 'explode', x: cx, y: cy,
@@ -271,7 +282,16 @@
       }
 
       loop(time) {
-        if (!this.isGameOver && time - this.lastTickTime > this.tickInterval) {
+        let deltaTime = time - this.lastTickTime;
+        
+        // [개선 3] 백그라운드 탭 시간 왜곡 방지
+        // 탭 비활성화 시 누적된 거대한 시간을 1턴 분량으로 캡핑(제한)
+        if (deltaTime > this.tickInterval * 2) {
+          this.lastTickTime = time - this.tickInterval;
+          deltaTime = this.tickInterval;
+        }
+
+        if (!this.isGameOver && deltaTime > this.tickInterval) {
           this.processTick();
           this.lastTickTime = time;
         }
@@ -280,8 +300,8 @@
       }
 
       render() {
-        const { ctx, canvas } = this;
-        const { width: w, height: h } = canvas;
+        const { ctx } = this;
+        const { w, h } = this; // [개선 2] 고해상도 스케일링이 적용된 논리적 크기 사용
         const s = this.state;
 
         // 배경색 (낮/밤/날씨)
@@ -429,8 +449,13 @@
     // ----------------------------------------------------------------------
     const { useState, useEffect, useRef, useCallback } = React;
 
-    const TopBar = ({ onGuideClick }) => (
-      <div className="absolute top-0 left-0 w-full p-4 flex justify-end items-center z-40 pointer-events-none" style={{ paddingTop: 'max(16px, var(--safe-top))' }}>
+    const TopBar = ({ onGuideClick, pendingBackup, onRetryBackup }) => (
+      <div className="absolute top-0 left-0 w-full p-4 flex justify-between items-center z-40 pointer-events-none" style={{ paddingTop: 'max(16px, var(--safe-top))' }}>
+        {pendingBackup ? (
+          <button onClick={onRetryBackup} className="pointer-events-auto bg-yellow-500 text-white px-3 py-1.5 rounded-full text-xs font-bold shadow-lg animate-pulse btn flex items-center gap-1">
+            ⚠️ 임시저장됨 (재전송)
+          </button>
+        ) : <div/>}
         <button onClick={onGuideClick} className="pointer-events-auto bg-black/60 text-white px-3 py-1.5 rounded-full text-sm font-bold backdrop-blur flex items-center gap-1 btn">
           ⚙️ DB 연동
         </button>
@@ -781,6 +806,12 @@
       const [showGuide, setShowGuide] = useState(false);
       const [isSubmitting, setIsSubmitting] = useState(false);
       const [submitError, setSubmitError] = useState('');
+      
+      // [개선 1] 로컬 스토리지 백업 상태 초기화
+      const [pendingBackup, setPendingBackup] = useState(() => {
+        const saved = localStorage.getItem('plant_tycoon_backup');
+        return saved ? JSON.parse(saved) : null;
+      });
 
       const navigate = useCallback((nextView) => { setView(nextView); window.history.pushState({ view: nextView }, ''); }, []);
 
@@ -794,21 +825,40 @@
       const submitData = async (data) => {
         if (!GOOGLE_SCRIPT_URL) return setSubmitError('DB 연동 URL이 없습니다.');
         setIsSubmitting(true);
+        
+        const payload = data.timestamp ? data : { 
+          timestamp: new Date().toLocaleString(), 
+          day: Math.ceil(data.turn / 2),
+          ...data 
+        };
+
         try {
-          const payload = { 
-            timestamp: new Date().toLocaleString(), 
-            day: Math.ceil(data.turn / 2), // 기존 시트 호환성 유지
-            ...data 
-          };
-          await fetch(GOOGLE_SCRIPT_URL, { method: 'POST', mode: 'no-cors', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+          const fetchPromise = fetch(GOOGLE_SCRIPT_URL, { method: 'POST', mode: 'no-cors', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+          // 타임아웃 8초 설정
+          const timeoutPromise = new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 8000));
+          
+          await Promise.race([fetchPromise, timeoutPromise]);
+          
+          // [개선 1] 전송 성공 시 백업 데이터 초기화
+          localStorage.removeItem('plant_tycoon_backup');
+          setPendingBackup(null);
           navigate('done');
-        } catch (err) { setSubmitError('제출 실패.'); } 
+        } catch (err) { 
+          // [개선 1] 실패/타임아웃 감지 시 로컬 스토리지에 자동 임시 저장 (오프라인 지원)
+          localStorage.setItem('plant_tycoon_backup', JSON.stringify(payload));
+          setPendingBackup(payload);
+          setSubmitError('네트워크 불안정으로 기기에 임시 저장되었습니다. 좌측 상단의 재전송 버튼을 눌러주세요.'); 
+        } 
         finally { setIsSubmitting(false); }
+      };
+
+      const handleRetryBackup = () => {
+        if (pendingBackup) submitData(pendingBackup);
       };
 
       return (
         <div className="font-sans text-gray-900 selection:bg-green-200 antialiased h-screen-safe relative overflow-hidden">
-          <TopBar onGuideClick={() => setShowGuide(true)} />
+          <TopBar onGuideClick={() => setShowGuide(true)} pendingBackup={pendingBackup} onRetryBackup={handleRetryBackup} />
           {view === 'intro' && <IntroView onStart={() => navigate('simulation')} />}
           {view === 'simulation' && <SimulationView onFinish={(data) => { setResultData(data); navigate('report'); }} />}
           {view === 'report' && <ReportView resultData={resultData} onSubmit={submitData} onRestart={() => navigate('simulation')} />}
